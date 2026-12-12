@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Wrap the signed release app in a native Installer product archive.
+tools_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+source "$tools_dir/build-paths.sh"
+if [[ $# -gt 1 ]]; then
+    printf 'Usage: %s [RELEASE.app]\n' "$0" >&2
+    exit 2
+fi
+
+if [[ $# -eq 0 ]]; then
+    bundle=$("$tools_dir/build-probe" release)
+else
+    bundle=$1
+fi
+metadata="$bundle/Contents/Info.plist"
+identifier=$(plutil -extract CFBundleIdentifier raw -o - "$metadata")
+release_id=$(plutil -extract CFBundleIdentifier raw -o - "$app_metadata")
+version=$(plutil -extract CFBundleShortVersionString raw -o - "$metadata")
+minimum_os=$(plutil -extract LSMinimumSystemVersion raw -o - "$metadata")
+if [[ "$identifier" != "$release_id" || ! "$identifier" =~ ^[A-Za-z0-9.-]+$ ||
+      ! "$app_name" =~ ^[A-Za-z0-9-]+$ || "$(plutil -extract CFBundleName raw -o - "$metadata")" != "$app_name" ||
+      "$(plutil -extract CFBundleDisplayName raw -o - "$metadata")" != "$app_name" ||
+      "$(plutil -extract CFBundleExecutable raw -o - "$metadata")" != "$app_executable" ||
+      ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || ! "$minimum_os" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ||
+      "$(xcrun lipo -archs "$bundle/Contents/MacOS/$app_executable")" != arm64 ]]; then
+    printf 'Expected a signed, versioned %s arm64 release.\n' "$app_name" >&2
+    exit 1
+fi
+codesign --verify --strict "$bundle"
+signing_details=$(codesign -dv --verbose=4 "$bundle" 2>&1)
+release_hash=$(printf '%s\n' "$signing_details" | sed -n 's/^CDHash=//p')
+if [[ ! "$release_hash" =~ ^[A-Fa-f0-9]{40}$ ]]; then
+    printf 'Could not identify the signed release bundle.\n' >&2
+    exit 1
+fi
+
+installer_resources="$workspace/Resources/Installer"
+package_id="$identifier.installer"
+component_filename="$app_name-payload.pkg"
+mkdir -p "$distribution_dir"
+staging=$(mktemp -d "$build_dir/.installer.XXXXXX")
+payload="$staging/Payload"
+component_plist="$staging/Components.plist"
+mkdir "$payload" "$staging/Scripts"
+ditto "$bundle" "$payload/$app_name.app"
+codesign --verify --strict "$payload/$app_name.app"
+sed -e "s/@APP_ID@/$identifier/g" -e "s/@APP_NAME@/$app_name/g" \
+    -e "s/@PREVIOUS_NAME@/$previous_name/g" \
+    "$installer_resources/bundle-settings" > "$staging/Scripts/bundle-settings"
+install -m 0755 "$installer_resources/preinstall" "$staging/Scripts/preinstall"
+xcrun swiftc -O -target "arm64-apple-macos$minimum_os" "$tools_dir/install_preview.swift" \
+    -o "$staging/Scripts/installer-helper"
+codesign --verify --strict "$staging/Scripts/installer-helper"
+sed -e "s/@APP_HASH@/$release_hash/g" "$installer_resources/postinstall" > "$staging/Scripts/postinstall"
+chmod 0755 "$staging/Scripts/preinstall" "$staging/Scripts/postinstall"
+
+package_revision=1
+package_version="$version.$package_revision"
+
+pkgbuild --analyze --root "$payload" "$component_plist" >&2
+plutil -replace 0.BundleIsRelocatable -bool false "$component_plist"
+# Preinstall authenticates an earlier app using its package receipt when its bundle ID differs.
+plutil -replace 0.BundleHasStrictIdentifier -bool false "$component_plist"
+plutil -replace 0.BundleIsVersionChecked -bool true "$component_plist"
+plutil -replace 0.BundleOverwriteAction -string upgrade "$component_plist"
+pkgbuild --root "$payload" --component-plist "$component_plist" \
+    --scripts "$staging/Scripts" --install-location /Applications \
+    --identifier "$package_id" --version "$package_version" "$staging/$component_filename" >&2
+
+sed -e "s/@APP_ID@/$identifier/g" -e "s/@PACKAGE_ID@/$package_id/g" \
+    -e "s/@APP_NAME@/$app_name/g" -e "s/@COMPONENT_FILENAME@/$component_filename/g" \
+    -e "s/@VERSION@/$package_version/g" -e "s/@MINIMUM_OS@/$minimum_os/g" \
+    "$installer_resources/Distribution.xml" > "$staging/Distribution.xml"
+
+product_options=(--distribution "$staging/Distribution.xml" --package-path "$staging"
+    --resources "$installer_resources/Presentation")
+if [[ -n "${SIMPLEDOCK_INSTALLER_SIGNING_IDENTITY:-}" ]]; then
+    product_options+=(--sign "$SIMPLEDOCK_INSTALLER_SIGNING_IDENTITY")
+fi
+
+filename="$app_name-$version-r$package_revision-macOS-arm64.pkg"
+productbuild "${product_options[@]}" "$staging/$filename" >&2
+mv -- "$staging/$filename" "$distribution_dir/$filename"
+printf '%s\n' "$distribution_dir/$filename"

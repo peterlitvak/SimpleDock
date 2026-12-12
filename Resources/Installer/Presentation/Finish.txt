@@ -1,0 +1,1 @@
+SimpleDock opens automatically. Approve its Accessibility request, then approve Screen Recording in macOS. If System Settings offers Quit & Reopen, choose it to finish enabling previews.

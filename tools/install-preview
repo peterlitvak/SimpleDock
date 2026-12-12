@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Keep one installed app and leave macOS to grant access to that copy.
+tools_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+source "$tools_dir/build-paths.sh"
+source_app=
+for argument in "$@"; do
+    case "$argument" in
+        --refresh-permissions) ;; # Accepted by older callers. Every install refreshes both permissions.
+        -h|--help)
+            printf 'Usage: %s [RELEASE.app]\n' "$0"
+            exit 0
+            ;;
+        *.app)
+            if [[ -n "$source_app" ]]; then printf 'Supply at most one release app.\n' >&2; exit 2; fi
+            source_app=$argument
+            ;;
+        *) printf 'Unknown argument: %s\n' "$argument" >&2; exit 2 ;;
+    esac
+done
+
+app_bundle="$app_name.app"
+app_names=("$app_name" "$previous_name")
+if [[ -z "$source_app" ]]; then
+    source_app="$distribution_dir/$app_bundle"
+    if [[ ! -d "$source_app" ]]; then source_app=$("$tools_dir/build-probe" release); fi
+fi
+identifier=$(plutil -extract CFBundleIdentifier raw -o - "$app_metadata")
+
+# Verify the current release identity and executable before replacing a bundle.
+validate_app() {
+    local app=$1 executable
+    executable=$(plutil -extract CFBundleExecutable raw -o - "$app/Contents/Info.plist") || return 1
+    [[ -d "$app" && ! -L "$app" ]] &&
+        [[ "$executable" == "$app_executable" ]] &&
+        [[ "$(plutil -extract CFBundleIdentifier raw -o - "$app/Contents/Info.plist")" == "$identifier" ]] &&
+        [[ "$(xcrun lipo -archs "$app/Contents/MacOS/$executable")" == arm64 ]] &&
+        codesign --verify --strict "$app"
+}
+
+if ! validate_app "$source_app" ||
+    [[ "$(plutil -extract CFBundleName raw -o - "$source_app/Contents/Info.plist")" != "$app_name" ]]; then
+    printf 'Expected a signed %s arm64 release at %s\n' "$app_name" "$source_app" >&2
+    exit 1
+fi
+
+installed=
+for applications in /Applications "$HOME/Applications"; do
+    for name in "${app_names[@]}"; do
+        candidate="$applications/$name.app"
+        [[ -e "$candidate" || -L "$candidate" ]] || continue
+        if [[ "$name" != "$app_name" &&
+              "$(plutil -extract CFBundleExecutable raw -o - "$candidate/Contents/Info.plist" 2>/dev/null)" != "$app_executable" ]]; then
+            continue
+        fi
+        if [[ -n "$installed" ]]; then
+            printf 'Two installed copies exist. Keep one before using this installer.\n%s\n%s\n' "$installed" "$candidate" >&2
+            exit 1
+        fi
+        installed=$candidate
+    done
+done
+
+destination_dir=/Applications
+if [[ -n "$installed" ]]; then
+    destination_dir=${installed%/*}
+elif [[ ! -w "$destination_dir" ]]; then
+    destination_dir="$HOME/Applications"
+    mkdir -p "$destination_dir"
+fi
+destination="$destination_dir/$app_bundle"
+
+if [[ ! -w "$destination_dir" ]]; then
+    printf 'The existing installation is in a folder you cannot update: %s\n' "$destination_dir" >&2
+    exit 1
+fi
+lock="$destination_dir/.simpledock-install.lock"
+if ! mkdir "$lock"; then
+    printf 'Another installation may be in progress at %s\n' "$destination_dir" >&2
+    exit 1
+fi
+stage=
+cleanup() {
+    if [[ -n "$stage" ]] && ! rmdir "$stage" 2>/dev/null; then
+        printf 'Staged copy preserved at %s\n' "$stage" >&2
+    fi
+    rmdir "$lock"
+}
+trap cleanup EXIT
+
+code_hash() {
+    codesign -dv --verbose=4 "$1" 2>&1 | sed -n 's/^CDHash=//p'
+}
+
+replace=true
+backup=
+if [[ -n "$installed" ]]; then
+    if ! validate_app "$installed"; then
+        printf 'The existing app at %s has a different release identity. Use the native package installer to upgrade an earlier SimpleDock release.\n' "$installed" >&2
+        exit 1
+    fi
+    installed_hash=$(code_hash "$installed")
+    if [[ "$installed" == "$destination" && -n "$installed_hash" && "$installed_hash" == "$(code_hash "$source_app")" ]]; then
+        replace=false
+    else
+        mkdir -p "$build_dir/install-backups"
+        backup_dir=$(mktemp -d "$build_dir/install-backups/previous.XXXXXX")
+        backup="$backup_dir/${installed##*/}"
+        backup="${backup%.app}.bundle-backup"
+    fi
+fi
+
+staged_app=
+if [[ "$replace" == true ]]; then
+    stage=$(mktemp -d "$destination_dir/.$app_name-install.XXXXXX")
+    staged_app="$stage/$app_bundle"
+    ditto "$source_app" "$staged_app"
+    validate_app "$staged_app"
+fi
+
+swift "$tools_dir/install_preview.swift" "$identifier" "$destination" "$staged_app" "$installed" "$backup"
+if [[ "$replace" == false ]]; then printf 'The same release is already installed.\n' >&2; fi
+
+swift "$tools_dir/install_preview.swift" --reset-installed-permissions "$identifier" "$destination"
+open -g -a "$destination"
+printf '%s\n' "$destination"

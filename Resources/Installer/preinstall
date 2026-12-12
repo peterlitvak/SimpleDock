@@ -1,0 +1,66 @@
+#!/bin/bash
+set -euo pipefail
+
+# Preserve the current and former app bundles before Installer replaces the payload.
+script_dir=$(/usr/bin/dirname "$0")
+source "$script_dir/bundle-settings"
+volume=${3:-}
+
+fail() {
+    printf '%s\n' "$1" >&2
+    exit 1
+}
+
+[[ "$volume" == /* && -d "$volume" ]] || fail 'Installer did not supply a target volume.'
+root=${volume%/}
+applications="$root/Applications"
+[[ -d "$applications" && ! -L "$applications" ]] || fail 'The target volume does not have a standard Applications folder.'
+destination="$applications/$app_name.app"
+app_names=("$app_name" "${legacy_names[@]}")
+
+if [[ -e "$destination" || -L "$destination" ]] && ! matches_app "$destination" &&
+    ! previous_app_identifier "$volume" "$destination" >/dev/null; then
+    fail "Move the existing item at $destination to another location before installing $app_name."
+fi
+
+if [[ -z "$root" ]]; then
+    for name in "${app_names[@]}"; do
+        quit_running_app "$volume" "$applications/$name.app" "$script_dir/installer-helper" ||
+            fail "Quit $name from its menu and run the installer again."
+    done
+
+    console_user=$(/usr/bin/stat -f '%Su' /dev/console)
+    if [[ "$console_user" != root && "$console_user" != loginwindow && -n "$console_user" ]]; then
+        home_record=$(/usr/bin/dscl . -read "/Users/$console_user" NFSHomeDirectory 2>/dev/null || true)
+        home_dir=${home_record#NFSHomeDirectory: }
+        if [[ "$home_dir" == /* ]]; then
+            for name in "${app_names[@]}"; do
+                personal_copy="$home_dir/Applications/$name.app"
+                if [[ ! "$personal_copy" -ef "$applications/$name.app" ]] &&
+                    matches_app "$personal_copy"; then
+                    fail "Move the existing copy at $personal_copy out of Applications before installing the system-wide copy."
+                fi
+            done
+        fi
+    fi
+fi
+
+umask 077
+previous_domain=
+for name in "${app_names[@]}"; do
+    bundle="$applications/$name.app"
+    if ! matches_app "$bundle"; then
+        prior_id=$(previous_app_identifier "$volume" "$bundle") || continue
+        if [[ -z "$previous_domain" ]]; then previous_domain=$prior_id; fi
+    fi
+    backup=$(make_backup_directory "$root") || fail 'The app backup folder is unavailable.'
+    saved_copy="$backup/$name.bundle-backup"
+    /usr/bin/ditto "$bundle" "$saved_copy"
+    printf 'Previous copy saved at %s\n' "$saved_copy"
+done
+
+if [[ -z "$root" ]]; then
+    if ! printf '%s\n' "$previous_domain" > "$script_dir/previous-preferences"; then
+        printf 'Could not record the previous app’s preferences domain.\n' >&2
+    fi
+fi

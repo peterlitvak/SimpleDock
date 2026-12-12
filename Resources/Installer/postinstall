@@ -1,0 +1,110 @@
+#!/bin/bash
+set -euo pipefail
+
+# Check the installed bundle, finish the upgrade, and open the app for the desktop user.
+script_dir=$(/usr/bin/dirname "${BASH_SOURCE[0]}")
+source "$script_dir/bundle-settings"
+release_hash='@APP_HASH@'
+
+# Move former bundles out of Applications after the new one is in place.
+retire_legacy_bundles() {
+    local root=$1 volume=${1:-/} name bundle backup
+    for name in "${legacy_names[@]}"; do
+        bundle="$root/Applications/$name.app"
+        matches_app "$bundle" || previous_app_identifier "$volume" "$bundle" >/dev/null || continue
+        if ! backup=$(make_backup_directory "$root") || ! /bin/mv -n "$bundle" "$backup/$name.bundle-backup"; then
+            printf 'Could not move %s out of Applications.\n' "$name" >&2
+            return 1
+        fi
+        printf 'Previous app moved to %s\n' "$backup/$name.bundle-backup"
+    done
+}
+
+# Read the earlier bundle ID that preinstall verified during the migration.
+previous_preferences_identifier() {
+    local marker="$script_dir/previous-preferences" previous_id
+    [[ -s "$marker" ]] || return 1
+    previous_id=$(<"$marker")
+    [[ "$previous_id" != "$identifier" && "$previous_id" =~ ^[A-Za-z0-9][A-Za-z0-9.-]+$ ]] || return 1
+    printf '%s\n' "$previous_id"
+}
+
+# Copy the earlier opacity setting once, before the app opens under its new ID.
+restore_previous_opacity() {
+    local uid=$1 previous_id opacity
+    local key=largePreviewOpacityPercentage
+    previous_id=$(previous_preferences_identifier) || return 0
+    if run_as_console_user "$uid" /usr/bin/defaults read "$identifier" "$key" >/dev/null 2>&1; then return 0; fi
+    opacity=$(run_as_console_user "$uid" /usr/bin/defaults read "$previous_id" "$key" 2>/dev/null) || return 0
+    [[ "$opacity" =~ ^(0|[1-9][0-9]{0,2})$ && "$opacity" -le 100 ]] || return 0
+    if ! run_as_console_user "$uid" /usr/bin/defaults write "$identifier" "$key" -int "$opacity"; then
+        printf 'Could not carry forward the previous large preview opacity.\n' >&2
+    fi
+}
+
+# Find the receipt-verified backup for the earlier bundle ID, including on a later reinstall.
+retired_bundle_for_reset() {
+    local backup_root=$1 backup name bundle
+    [[ -d "$backup_root" ]] && protected_directory "$backup_root" || return 1
+    for backup in "$backup_root"/previous.*; do
+        [[ -d "$backup" ]] && protected_directory "$backup" || continue
+        for name in "$app_name" "${legacy_names[@]}"; do
+            bundle="$backup/$name.bundle-backup"
+            if previous_app_identifier / "$bundle" >/dev/null; then
+                printf '%s\n' "$bundle"
+                return 0
+            fi
+        done
+    done
+    return 1
+}
+
+# Reset only SimpleDock decisions. Register the current URL last so the native requests refer to it.
+reset_console_permissions() {
+    local uid=$1 app=$2 helper="$script_dir/installer-helper" backup retired_id result=0
+    if backup=$(retired_bundle_for_reset "$(app_support_path '')/Backups"); then
+        retired_id=$(app_identifier "$backup") || return 1
+        run_install_helper "$uid" "$helper" --reset-retired-permissions "$retired_id" "$backup" || result=1
+    fi
+    run_install_helper "$uid" "$helper" --reset-installed-permissions "$identifier" "$app" || result=1
+    return "$result"
+}
+
+# Verify that this package supplied the app before changing permissions or opening it.
+verify_installed_app() {
+    local app=$1 installed_hash
+    matches_app "$app" || return 1
+    installed_hash=$(/usr/bin/codesign -dv --verbose=4 "$app" 2>&1 | /usr/bin/sed -n 's/^CDHash=//p') || return 1
+    [[ "$installed_hash" == "$release_hash" ]] && /usr/bin/codesign --verify --strict "$app"
+}
+
+# Ask Launch Services to open the installed copy without taking Installer's focus.
+launch_installed_app() {
+    local uid=$1 app=$2
+    if ! run_as_console_user "$uid" /usr/bin/open -g -a "$app"; then
+        printf 'Could not open %s automatically. Open it from Applications.\n' "$app_name" >&2
+    fi
+}
+
+main() {
+    local volume=${3:-}
+    [[ "$volume" == /* && -d "$volume" ]] || return 0
+    local root=${volume%/}
+    local app="$root/Applications/$app_name.app" uid=
+    if ! verify_installed_app "$app"; then
+        printf 'Installer could not verify the app from this package at %s.\n' "$app"
+        return 0
+    fi
+    umask 077
+    retire_legacy_bundles "$root" || return 1
+    if [[ "$volume" == / ]] && uid=$(console_user_id); then
+        restore_previous_opacity "$uid"
+        if ! reset_console_permissions "$uid" "$app"; then
+            printf 'Could not finish resetting the SimpleDock privacy entries.\n' >&2
+            return 1
+        fi
+        launch_installed_app "$uid" "$app"
+    fi
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; fi

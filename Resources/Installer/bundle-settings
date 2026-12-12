@@ -1,0 +1,119 @@
+# Shared app identity and backup paths for the native Installer hooks.
+identifier='@APP_ID@'
+app_name='@APP_NAME@'
+legacy_names=('@PREVIOUS_NAME@')
+
+app_identifier() {
+    /usr/bin/plutil -extract CFBundleIdentifier raw -o - "$1/Contents/Info.plist" 2>/dev/null
+}
+
+# Check the identifier before touching a bundle at an installation path.
+matches_app() {
+    [[ -d "$1" && ! -L "$1" && "$(app_identifier "$1")" == "$identifier" ]]
+}
+
+# Identify a previously packaged SimpleDock app by its receipt and signature.
+previous_app_identifier() {
+    local volume=$1 bundle=$2 bundle_name previous_id receipt location
+    [[ "$volume" == / && -d "$bundle" && ! -L "$bundle" ]] || return 1
+    previous_id=$(app_identifier "$bundle") || return 1
+    [[ "$previous_id" != "$identifier" && "$previous_id" =~ ^[A-Za-z0-9][A-Za-z0-9.-]+$ ]] || return 1
+    bundle_name=${bundle##*/}
+    bundle_name=${bundle_name%.bundle-backup}
+    bundle_name=${bundle_name%.app}
+    [[ "$(/usr/bin/plutil -extract CFBundleName raw -o - "$bundle/Contents/Info.plist")" == "$bundle_name" &&
+        "$(/usr/bin/plutil -extract CFBundleExecutable raw -o - "$bundle/Contents/Info.plist")" == simple-dock ]] || return 1
+    receipt="$previous_id.installer"
+    location=$(/usr/sbin/pkgutil --pkg-info-plist "$receipt" 2>/dev/null |
+        /usr/bin/plutil -extract install-location raw -o - - 2>/dev/null) || return 1
+    [[ "${location#/}" == Applications ]] || return 1
+    /usr/sbin/pkgutil --files "$receipt" | /usr/bin/grep -Fx "$bundle_name.app/Contents/MacOS/simple-dock" >/dev/null || return 1
+    /usr/bin/codesign --verify --strict "$bundle" 2>/dev/null || return 1
+    printf '%s\n' "$previous_id"
+}
+
+# Use the console user's credentials and graphical login session.
+run_as_console_user() {
+    local uid=$1
+    shift
+    /bin/launchctl asuser "$uid" /usr/bin/sudo -n -H -u "#$uid" -- "$@"
+}
+
+# Find the signed-in desktop user on the boot volume.
+console_user_id() {
+    local uid account
+    read -r uid account < <(/usr/bin/stat -f '%u %Su' /dev/console) || return 1
+    if [[ ! "$uid" =~ ^[1-9][0-9]*$ || -z "$account" || "$account" == loginwindow || "$account" == _* ]]; then
+        return 1
+    fi
+    printf '%s\n' "$uid"
+}
+
+# Check for an executable still running from the installation path.
+app_is_running() {
+    /usr/bin/pgrep -f "^${1%.app}[.]app/Contents/MacOS/" >/dev/null
+}
+
+# Let the desktop user execute the packaged helper. A retired app needs a readable .app URL for tccutil.
+run_install_helper() (
+    local uid=$1 helper=$2 operation=$3 app_id=$4 bundle=$5 scratch temporary_app= name account
+    local template=/private/tmp/simpledock-install.XXXXXX
+    # Launch Services excludes app bundles under the system temporary directory from ID lookups.
+    if [[ "$operation" == --reset-retired-permissions ]]; then template="/Applications/$app_name Migration.XXXXXX"; fi
+    scratch=$(/usr/bin/mktemp -d "$template") || return 1
+    trap '/bin/rm -f "$scratch/installer-helper"; if [[ -n "$temporary_app" ]]; then /bin/rm -rf "$temporary_app"; fi; /bin/rmdir "$scratch"' EXIT
+    /usr/bin/install -m 0755 "$helper" "$scratch/installer-helper" || return 1
+    if [[ "$operation" == --reset-retired-permissions ]]; then
+        name=${bundle##*/}
+        temporary_app="$scratch/${name%.bundle-backup}.app"
+        /usr/bin/ditto "$bundle" "$temporary_app" || return 1
+        /usr/bin/codesign --verify --strict "$temporary_app" || return 1
+        account=$(/usr/bin/id -nu "$uid") || return 1
+        /bin/chmod +a "user:$account allow search" "$scratch" || return 1
+        bundle=$temporary_app
+    else
+        /bin/chmod 0711 "$scratch" || return 1
+    fi
+    run_as_console_user "$uid" "$scratch/installer-helper" "$operation" "$app_id" "$bundle"
+)
+
+# Close a verified installed app even when its bundle ID predates this package.
+quit_running_app() {
+    local volume=$1 bundle=$2 helper=$3 app_id uid
+    app_is_running "$bundle" || return 0
+    if matches_app "$bundle"; then
+        /usr/bin/codesign --verify --strict "$bundle" || return 1
+        app_id=$identifier
+    else
+        app_id=$(previous_app_identifier "$volume" "$bundle") || return 1
+    fi
+    uid=$(console_user_id) || return 1
+    if ! run_install_helper "$uid" "$helper" --quit-installed-copy "$app_id" "$bundle" || app_is_running "$bundle"; then
+        return 1
+    fi
+    printf 'Closed %s for the upgrade.\n' "$bundle"
+}
+
+# Keep upgrade backups and permission state together.
+app_support_path() {
+    printf '%s/Library/Application Support/%s\n' "$1" "$app_name"
+}
+
+protected_directory() {
+    local directory=$1 owner mode
+    [[ ! -L "$directory" ]] && /bin/mkdir -p "$directory" || return 1
+    owner=$(/usr/bin/stat -f '%u' "$directory") || return 1
+    mode=$(/usr/bin/stat -f '%Lp' "$directory") || return 1
+    [[ "$owner" == "$EUID" && "$mode" =~ ^[0-7]+$ ]] && (( (8#$mode & 8#022) == 0 ))
+}
+
+# Give each preserved bundle a private directory outside of Applications.
+make_backup_directory() {
+    local root=$1 directory app_support backup_root
+    app_support=$(app_support_path "$root")
+    backup_root="$app_support/Backups"
+    for directory in "$root/Library" "$root/Library/Application Support" "$app_support" "$backup_root"; do
+        protected_directory "$directory" || return 1
+    done
+    /usr/bin/mktemp -d "$backup_root/previous.XXXXXX"
+}

@@ -1,0 +1,5 @@
+SimpleDock shows the windows of an app when you hover over its Dock icon.
+
+This installer places SimpleDock in Applications. It backs up earlier SimpleDock installations before upgrading them.
+
+Each installation clears SimpleDock’s Accessibility and Screen Recording decisions for the signed-in user. When SimpleDock opens, macOS asks you to approve access.

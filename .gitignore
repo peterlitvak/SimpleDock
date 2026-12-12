@@ -1,0 +1,13 @@
+/local/
+
+# Private keys and Keychain exports.
+*.key
+*.pem
+*.p12
+*.pfx
+
+# Caches from tools run directly.
+/.build/
+/.swiftpm/
+__pycache__/
+.DS_Store

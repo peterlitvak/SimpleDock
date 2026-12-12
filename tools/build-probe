@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Build and sign an Apple-silicon app bundle so macOS can manage access by app.
+tools_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+source "$tools_dir/build-paths.sh"
+cd -- "$workspace"
+
+configuration=${1:-debug}
+case "$configuration" in
+    debug)
+        bundle_path="$build_dir/$app_name-dev.app"
+        sign_options=(--force --sign -)
+        ;;
+    release)
+        bundle_path="$distribution_dir/$app_name.app"
+        identity=${SIMPLEDOCK_SIGNING_IDENTITY:-}
+        timestamp_option=--timestamp
+        local_identity_file="$workspace/local/self-signing-identity"
+        if [[ -z "$identity" && ( -e "$local_identity_file" || -L "$local_identity_file" ) ]]; then
+            if [[ ! -f "$local_identity_file" ]] || ! identity=$(<"$local_identity_file") ||
+                [[ ! "$identity" =~ ^[[:xdigit:]]{40}$ ]]; then
+                printf 'Expected a 40-character signing certificate fingerprint in %s.\n' "$local_identity_file" >&2
+                exit 1
+            fi
+            timestamp_option=--timestamp=none
+        fi
+        identity=${identity:--}
+        sign_options=(--force --sign "$identity" --options runtime)
+        if [[ "$identity" != - ]]; then sign_options+=("$timestamp_option"); fi
+        ;;
+    *) configuration=invalid ;;
+esac
+if [[ "$configuration" == invalid || $# -gt 1 ]]; then
+    printf 'Usage: %s [debug|release]\n' "$0" >&2
+    exit 2
+fi
+
+build_options=(--scratch-path "$build_dir/swiftpm" --configuration "$configuration" --arch arm64)
+swift build "${build_options[@]}" --product SimpleDock >&2
+binary_dir=$(swift build "${build_options[@]}" --show-bin-path)
+
+mkdir -p "$bundle_path/Contents/MacOS" "$bundle_path/Contents/Resources"
+app_binary="$bundle_path/Contents/MacOS/$app_executable"
+install -m 0755 "$binary_dir/SimpleDock" "$app_binary"
+metadata="$bundle_path/Contents/Info.plist"
+install -m 0644 "$app_metadata" "$metadata"
+icon_name=$(plutil -extract CFBundleIconFile raw -o - "$metadata")
+install -m 0644 "$workspace/Resources/$icon_name" "$bundle_path/Contents/Resources/$icon_name"
+if [[ "$configuration" == debug ]]; then
+    identifier=$(plutil -extract CFBundleIdentifier raw -o - "$metadata")
+    plutil -replace CFBundleIdentifier -string "$identifier.dev" "$metadata"
+    plutil -replace CFBundleDisplayName -string "$app_name-dev" "$metadata"
+    plutil -replace CFBundleName -string "$app_name-dev" "$metadata"
+else
+    # Remove build-machine paths carried in debug symbols before signing the release.
+    xcrun strip -S "$app_binary"
+fi
+plutil -lint "$metadata" >&2
+codesign "${sign_options[@]}" "$bundle_path" >&2
+codesign --verify --strict "$bundle_path"
+printf '%s\n' "$bundle_path"

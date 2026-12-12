@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Create a versioned local archive after the release bundle has been signed and verified.
+tools_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+source "$tools_dir/build-paths.sh"
+bundle=$("$tools_dir/build-probe" release)
+version=$(plutil -extract CFBundleShortVersionString raw -o - "$bundle/Contents/Info.plist")
+architecture=$(xcrun lipo -archs "$bundle/Contents/MacOS/$app_executable")
+if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || "$architecture" != arm64 ]]; then
+    printf 'Expected a versioned arm64 release bundle.\n' >&2
+    exit 1
+fi
+
+destination=$(dirname -- "$bundle")
+archive_name="$app_name-$version-macOS-arm64.zip"
+staging=$(mktemp -d "$destination/.package.XXXXXX")
+ditto -c -k --keepParent "$bundle" "$staging/$archive_name"
+mv -- "$staging/$archive_name" "$destination/$archive_name"
+rmdir -- "$staging"
+printf '%s\n' "$destination/$archive_name"
